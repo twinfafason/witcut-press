@@ -41,3 +41,7 @@ create table if not exists witcut_salon (
 3. Vercel(또는 Cloudflare) 환경변수에 아래 2개를 추가합니다:
    - `SUPABASE_URL`
    - `SUPABASE_SERVICE_ROLE_KEY` (또는 RLS 정책을 연 `SUPABASE_ANON_KEY`)
+
+## 방문 통계
+
+Vercel Web Analytics를 사용합니다. `index.html`의 `/_vercel/insights/script.js`가 방문자·페이지뷰를 수집합니다.
