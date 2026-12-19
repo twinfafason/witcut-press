@@ -132,9 +132,105 @@ async function getCandidateModels(apiKey) {
   return models.slice(0, 5);
 }
 
+// ─────────────────────────────────────────────────────────────
+// 남용 방지: IP별 인메모리 호출 제한 + 과대 페이로드 차단
+// (서버리스 인스턴스 메모리에만 남는 휘발성 카운터)
+// ─────────────────────────────────────────────────────────────
+const RATE_LIMIT_PER_MINUTE = 5;
+const RATE_LIMIT_PER_HOUR = 20;
+const MINUTE_MS = 60 * 1000;
+const HOUR_MS = 60 * MINUTE_MS;
+const MAX_IMAGE_BASE64_LENGTH = 8 * 1024 * 1024; // 8MB
+const MAX_REQUEST_BYTES = 10 * 1024 * 1024; // 8MB 이미지 + JSON 여유분
+const MAX_TRACKED_IPS = 5000;
+const RATE_LIMIT_MESSAGE = '요청이 너무 많습니다. 잠시 후 다시 시도해 주세요.';
+const PAYLOAD_TOO_LARGE_MESSAGE = '이미지 데이터가 너무 큽니다. 8MB 이하의 이미지만 보낼 수 있습니다.';
+
+const rateLimitHits = new Map(); // ip -> 최근 1시간 이내 요청 시각(ms) 오름차순 배열
+
+function normalizeIp(raw) {
+  if (!raw) return '';
+  let ip = String(raw).split(',')[0].trim().toLowerCase().slice(0, 64);
+  if (ip.startsWith('[')) {
+    const end = ip.indexOf(']');
+    if (end > -1) ip = ip.slice(1, end);
+  } else if (ip.includes('.') && ip.includes(':') && !ip.includes('::')) {
+    ip = ip.slice(0, ip.lastIndexOf(':'));
+  }
+  if (!ip.includes(':')) return ip;
+  const mapped = ip.match(/^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/);
+  if (mapped) return mapped[1];
+  const [head, tail] = ip.split('::');
+  const headGroups = head ? head.split(':') : [];
+  const tailGroups = tail !== undefined ? (tail ? tail.split(':') : []) : null;
+  const groups = tailGroups === null
+    ? headGroups
+    : [...headGroups, ...Array(Math.max(0, 8 - headGroups.length - tailGroups.length)).fill('0'), ...tailGroups];
+  return groups.length >= 4 ? `${groups.slice(0, 4).join(':')}::/64` : ip;
+}
+
+function firstHeaderValue(value) {
+  if (Array.isArray(value)) value = value[0];
+  if (typeof value !== 'string') return '';
+  return value.split(',')[0].trim();
+}
+
+function getClientIp(req) {
+  const headers = req.headers || {};
+  const candidates = [
+    firstHeaderValue(headers['x-real-ip']),
+    firstHeaderValue(headers['x-vercel-forwarded-for']),
+    firstHeaderValue(headers['x-forwarded-for'])
+  ];
+  for (const candidate of candidates) {
+    const ip = normalizeIp(candidate);
+    if (ip) return ip;
+  }
+  return normalizeIp(req.socket && req.socket.remoteAddress) || 'unknown';
+}
+
+function pruneExpiredRateLimitHits(now) {
+  for (const [ip, hits] of rateLimitHits) {
+    const fresh = hits.filter(ts => now - ts < HOUR_MS);
+    if (fresh.length === 0) rateLimitHits.delete(ip);
+    else if (fresh.length !== hits.length) rateLimitHits.set(ip, fresh);
+  }
+}
+
+function checkRateLimit(ip, now = Date.now()) {
+  const key = ip || 'unknown';
+  if (!rateLimitHits.has(key) && rateLimitHits.size >= MAX_TRACKED_IPS) {
+    pruneExpiredRateLimitHits(now);
+    while (rateLimitHits.size >= MAX_TRACKED_IPS) {
+      rateLimitHits.delete(rateLimitHits.keys().next().value);
+    }
+  }
+
+  const hits = (rateLimitHits.get(key) || []).filter(ts => now - ts < HOUR_MS);
+  const lastMinute = hits.filter(ts => now - ts < MINUTE_MS);
+
+  if (lastMinute.length >= RATE_LIMIT_PER_MINUTE || hits.length >= RATE_LIMIT_PER_HOUR) {
+    rateLimitHits.set(key, hits);
+    const waitMs = hits.length >= RATE_LIMIT_PER_HOUR
+      ? HOUR_MS - (now - hits[hits.length - RATE_LIMIT_PER_HOUR])
+      : MINUTE_MS - (now - lastMinute[lastMinute.length - RATE_LIMIT_PER_MINUTE]);
+    return { allowed: false, retryAfter: Math.max(1, Math.ceil(waitMs / 1000)) };
+  }
+
+  hits.push(now);
+  rateLimitHits.set(key, hits);
+  return { allowed: true, retryAfter: 0 };
+}
+
 module.exports = async function handler(req, res) {
   if (req.method !== 'POST') {
     return res.status(405).json({ error: 'Method Not Allowed' });
+  }
+
+  const rate = checkRateLimit(getClientIp(req));
+  if (!rate.allowed) {
+    res.setHeader('Retry-After', String(rate.retryAfter));
+    return res.status(429).json({ error: RATE_LIMIT_MESSAGE });
   }
 
   const apiKey = process.env.GEMINI_API_KEY;
@@ -142,10 +238,21 @@ module.exports = async function handler(req, res) {
     return res.status(500).json({ error: 'GEMINI_API_KEY is not configured' });
   }
 
+  const declaredLength = Number((req.headers || {})['content-length'] || 0);
+  if (declaredLength > MAX_REQUEST_BYTES) {
+    return res.status(413).json({ error: PAYLOAD_TOO_LARGE_MESSAGE });
+  }
+
   try {
     const { imageBase64, spice, lang, avoidHeadlines, avoidTemplates, lockedTemplate } = req.body || {};
     if (!imageBase64) {
       return res.status(400).json({ error: 'Missing imageBase64' });
+    }
+    if (typeof imageBase64 !== 'string') {
+      return res.status(400).json({ error: 'Invalid imageBase64' });
+    }
+    if (imageBase64.length > MAX_IMAGE_BASE64_LENGTH) {
+      return res.status(413).json({ error: PAYLOAD_TOO_LARGE_MESSAGE });
     }
 
     const candidates = await getCandidateModels(apiKey);
