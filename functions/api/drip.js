@@ -216,6 +216,67 @@ function checkRateLimit(ip, now = Date.now()) {
   return { allowed: true, retryAfter: 0 };
 }
 
+// ─────────────────────────────────────────────────────────────
+// 전역(인스턴스 공유) 호출 제한: Supabase RPC
+// SUPABASE_URL 과 SUPABASE_SERVICE_ROLE_KEY(또는 SUPABASE_ANON_KEY)가 있으면
+// 워커 인스턴스가 갈라져도 같은 카운트를 센다.
+// 설정이 없거나 Supabase 응답에 실패하면 위 인메모리 제한으로 폴백한다.
+// ─────────────────────────────────────────────────────────────
+const SUPABASE_RATE_LIMIT_RPC = 'witcut_rate_limit_hit';
+const SUPABASE_RATE_LIMIT_TIMEOUT_MS = 3000;
+
+function getSupabaseRateLimitConfig(env) {
+  const url = String((env && env.SUPABASE_URL) || '').trim().replace(/\/+$/, '');
+  const key = String((env && (env.SUPABASE_SERVICE_ROLE_KEY || env.SUPABASE_ANON_KEY)) || '').trim();
+  if (!url || !key) return null;
+  return { url, key };
+}
+
+function buildSupabaseHeaders(key) {
+  const headers = { apikey: key, 'Content-Type': 'application/json' };
+  if (key.startsWith('eyJ')) headers.Authorization = `Bearer ${key}`;
+  return headers;
+}
+
+async function checkGlobalRateLimit(env, ip) {
+  const config = getSupabaseRateLimitConfig(env);
+  if (!config) return null; // 설정 없음 → 인메모리 폴백
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), SUPABASE_RATE_LIMIT_TIMEOUT_MS);
+  try {
+    const res = await fetch(`${config.url}/rest/v1/rpc/${SUPABASE_RATE_LIMIT_RPC}`, {
+      method: 'POST',
+      headers: buildSupabaseHeaders(config.key),
+      body: JSON.stringify({
+        p_ip: ip || 'unknown',
+        p_minute_limit: RATE_LIMIT_PER_MINUTE,
+        p_hour_limit: RATE_LIMIT_PER_HOUR
+      }),
+      signal: controller.signal
+    });
+    if (!res.ok) return null; // 함수/표가 아직 없거나 권한 문제 → 인메모리 폴백
+    const data = await res.json();
+    const row = Array.isArray(data) ? data[0] : data;
+    if (!row || typeof row.allowed !== 'boolean') return null;
+    const retryAfter = Number(row.retry_after);
+    return {
+      allowed: row.allowed,
+      retryAfter: row.allowed ? 0 : Math.max(1, Number.isFinite(retryAfter) ? Math.ceil(retryAfter) : 1)
+    };
+  } catch (err) {
+    return null; // 네트워크 오류·타임아웃 → 인메모리 폴백
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function checkRateLimitShared(env, ip, now = Date.now()) {
+  const global = await checkGlobalRateLimit(env, ip);
+  if (global) return global;
+  return checkRateLimit(ip, now);
+}
+
 function errorResponse(status, error, extraHeaders = {}) {
   return new Response(JSON.stringify({ error }), {
     status,
@@ -226,7 +287,7 @@ function errorResponse(status, error, extraHeaders = {}) {
 export async function onRequestPost(context) {
   const request = context.request;
 
-  const rate = checkRateLimit(getClientIp(request));
+  const rate = await checkRateLimitShared(context.env, getClientIp(request));
   if (!rate.allowed) {
     return errorResponse(429, RATE_LIMIT_MESSAGE, { 'Retry-After': String(rate.retryAfter) });
   }

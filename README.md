@@ -23,6 +23,13 @@
 2. Settings → Environment variables에 `GEMINI_API_KEY`를 추가합니다.
 3. 배포 완료! (`/functions/api/drip.js`가 `/api/drip`으로 자동 동작)
 
+### 전역 호출 제한 (선택 · Supabase)
+`/api/drip`은 IP당 **1분 5회 · 1시간 20회**로 제한하고 초과 시 `429` + `Retry-After`를 돌려줍니다.
+기본 카운터는 서버 메모리라 인스턴스가 갈라지면 따로 세지만, `SUPABASE_URL`과 `SUPABASE_SERVICE_ROLE_KEY`(또는 `SUPABASE_ANON_KEY`)가 설정돼 있으면 모든 인스턴스가 Supabase의 같은 카운트를 셉니다.
+1. Supabase SQL Editor에서 [`supabase/witcut-rate-limits.sql`](supabase/witcut-rate-limits.sql)을 실행합니다(표 `witcut_rate_limits` + RPC `witcut_rate_limit_hit`).
+2. Vercel(또는 Cloudflare) 환경변수에 `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`를 추가합니다. (방명록에서 이미 쓰고 있다면 그대로 동작합니다.)
+3. 설정이 없거나 Supabase 응답에 실패하면 자동으로 기존 메모리 카운터로 폴백합니다.
+
 ## 3. 〈살롱 방명록 · 작은 전시실〉 Supabase 연동 (선택)
 방문자들의 후기와 전시 작품을 저장·공유하려면 무료 Supabase 프로젝트에서 아래만 설정하세요:
 1. **SQL Editor**에서 테이블 생성:
